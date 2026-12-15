@@ -1,5 +1,11 @@
 # Multi-agent Orchestrator
 
+A Python service that routes each query to a single LLM call, one of five specialised agents
+(planner, code, search, math, vision), or a DAG of agents, and streams the result back to the
+client.
+
+## Overview
+
 Routes each query to **(a)** a single LLM call, **(b)** one of five specialised agents
 (planner · code · search · math · vision), or **(c)** a DAG of agents. Tokens stream to the user
 even when agents are chained, every agent has its own timeout and retry policy, one failing
@@ -10,7 +16,34 @@ Runs on Claude Opus 5.5 (server-side refusal fallbacks on, `effort` tuned per ag
 offline on a deterministic mock provider with fault injection. That's how the tests and the
 demos below show retries, timeouts and the kill-switch working.
 
+## Features
+
+- **Routing:** a free keyword classifier handles clear cases. An LLM call decides only when the
+  query is ambiguous, and a heuristic fallback covers failures of that call.
+- **Five agents:** planner (structured plan), code (working code in one fenced block), search
+  (BM25 over a local knowledge base, answers with `[kb:id]` citations), math (exact arithmetic
+  with a sandboxed calculator, no LLM tokens), and vision (describes an attached image).
+- **DAG planning:** the plan is validated for unknown dependencies, duplicate nodes and cycles
+  before anything runs. Independent steps run in parallel.
+- **Streaming:** every token is tagged with its node id. The final answer streams as the
+  `answer` node. The event queue is bounded, so a slow client applies back-pressure.
+- **Failure handling:** per-agent timeouts, retries with exponential backoff and jitter for
+  retryable errors only, and a `node_retry` event that tells the client to discard partial text.
+  A node still runs if at least one of its dependencies succeeded, and the request ends as
+  `partial` when some branches fail.
+- **Cost tracking:** token usage is recorded for every LLM call and broken down per component.
+  An optional USD budget can stop the request.
+- **Kill-switch:** the whole request is bounded by a time limit (30 s by default), and running
+  agents are cancelled when it fires. Completed results are still returned.
+- **Client disconnect:** closing the stream cancels the request, so no further LLM calls are made.
+- **Fault injection:** the mock provider can fail or delay calls by task name (`--fail`, `--hang`),
+  which is how the retry, timeout and kill-switch paths are exercised offline.
+- **Interfaces:** an `orchestrate` command-line tool and a FastAPI service with server-sent events.
+
 ## Demo
+
+Both examples use the mock provider's fault-injection flags (`--fail`, `--hang`), so they run
+without an API key.
 
 ```text
 $ orchestrate "explain what a KV cache is and explain what BM25 is, then write python code for an LRU cache" --fail agent:search:1
@@ -39,7 +72,9 @@ Partial results:
 Not completed: s2_code
 ```
 
-## 1 · Topology
+## How it works
+
+### Topology
 
 ```mermaid
 flowchart LR
@@ -64,7 +99,7 @@ flowchart LR
     O --- C[[cost tracker]]
 ```
 
-## 2 · Agent class hierarchy
+### Agent class hierarchy
 
 ```mermaid
 classDiagram
@@ -101,7 +136,7 @@ classDiagram
 Agents only implement `run(ctx)`. Retries, timeouts, state transitions and cost accounting live
 in the executor, so every agent gets the same failure semantics, and a new agent is ~10 lines.
 
-## 3 · Single-agent execution state machine
+### Single-agent execution state machine
 
 ```mermaid
 stateDiagram-v2
@@ -125,7 +160,7 @@ stateDiagram-v2
 
 The transition table is enforced in code (`state.py`); an illegal transition raises.
 
-## 4 · Streaming under an agent chain
+### Streaming under an agent chain
 
 ```mermaid
 sequenceDiagram
@@ -176,10 +211,54 @@ sequenceDiagram
 | Client disconnect | closing the stream cancels the driver task: no further LLM calls are made (tested) |
 | Safety | the math agent never `eval`s: whitelisted AST nodes, bounded exponents; `max_retries=0` on the Claude client so retries aren't doubled |
 
-## Run it
+## Tech stack
+
+- **Language and runtime:** Python 3.11+ (`requires-python` in `pyproject.toml`). The Docker image
+  uses `python:3.12-slim`.
+- **LLM:** the `anthropic` SDK, calling `claude-opus-5-5` (Claude Opus 5.5).
+- **Models and validation:** `pydantic` v2 for the router and planner output schemas.
+- **API:** FastAPI with server-sent events, served by `uvicorn`.
+- **Dev tooling:** `pytest`, `httpx` (API tests) and `ruff`. CI runs on GitHub Actions.
+
+## Project structure
+
+```text
+src/orchestrator/
+  agents.py        agent classes: planner, code, search, math, vision
+  api.py           FastAPI app: GET /healthz, GET /v1/agents, POST /v1/query (SSE)
+  cli.py           the `orchestrate` command
+  cost.py          token usage, cost tracker and the $ budget kill-switch
+  executor.py      DAG executor: timeouts, retries, partial results, kill-switch
+  llm.py           Claude provider and deterministic mock provider with fault injection
+  planner.py       plan model, topological validation, heuristic planner
+  router.py        direct / single / DAG routing
+  state.py         node state machine (illegal transitions raise)
+  tools.py         safe calculator, BM25 search index, image info
+  data/kb.jsonl    knowledge base used by the search agent
+tests/             test_components.py, test_orchestrator.py
+Dockerfile         container image that serves the API on port 8000
+.github/workflows/ci.yml   ruff and pytest on push and pull request
+```
+
+## Getting started
+
+Prerequisites: Python 3.11 or newer.
 
 ```bash
 pip install -e ".[dev]"
+```
+
+### Configuration
+
+| Variable | Effect |
+|---|---|
+| `ANTHROPIC_API_KEY` | When set, the orchestrator calls Claude Opus 5.5. When unset, it uses the offline mock. |
+| `ORCH_PROVIDER` | Set to `mock` to force the offline provider for the API, even when a key is set. |
+| `ORCH_KILL_AFTER_S` | Time limit for an API request in seconds. Defaults to `30`. |
+
+### Run it
+
+```bash
 orchestrate "What is 12% of 250?"                                 # math agent, zero LLM tokens
 orchestrate "explain BM25 and explain HNSW, then write python code comparing them"
 orchestrate "..." --fail agent:search:2 --hang agent:code:20 --kill-after 5   # fault injection (mock)
@@ -189,9 +268,48 @@ uvicorn --factory orchestrator.api:create_app --port 8000          # POST /v1/qu
 With `ANTHROPIC_API_KEY` set it uses Claude Opus 5.5; otherwise (or with `--provider mock`) it
 uses the offline mock.
 
+CLI options:
+
+| Option | Meaning |
+|---|---|
+| `--image PATH` | PNG or JPEG to attach for the vision agent |
+| `--provider {auto,claude,mock}` | Provider to use. `auto` (default) picks Claude when a key is set. |
+| `--kill-after SECONDS` | Kill-switch time limit. Defaults to 30. |
+| `--max-cost USD` | Kill-switch on request cost |
+| `--timeout AGENT:SECONDS` | Per-agent timeout override |
+| `--fail TASK:N` | Mock only: the first N calls whose task contains `TASK` fail transiently. Use names such as `agent:search`. |
+| `--hang TASK:SECONDS` | Mock only: calls whose task contains `TASK` are delayed |
+| `--json` | Print raw events |
+
+### API
+
+- `GET /healthz`: health check
+- `GET /v1/agents`: lists the available agents
+- `POST /v1/query`: runs a query and streams events as server-sent events
+
+### Docker
+
+```bash
+docker build -t agent-orchestrator .
+docker run -p 8000:8000 -e ANTHROPIC_API_KEY agent-orchestrator
+```
+
+The container runs as a non-root user. Without `ANTHROPIC_API_KEY`, it uses the mock provider.
+
 ## Tests
 
 `pytest`: 42 tests. Routing, plan validation, the state machine (including illegal transitions),
 the safe calculator rejecting code, BM25, retries and discarding partial output, per-agent timeouts,
 parallel execution of independent steps, partial results, skip-on-all-deps-failed, the time and cost
 kill-switches, back-pressure, client disconnect, and the SSE API.
+
+The tests use the mock provider, so they need no API key.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every push and pull request with Python 3.12. It runs
+`ruff check src tests` and then `pytest -q`.
+
+## License
+
+MIT, as declared in `pyproject.toml`.
